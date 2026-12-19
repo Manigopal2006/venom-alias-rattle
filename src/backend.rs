@@ -43,17 +43,23 @@ fn number(b: &mut FunctionBuilder, n: f64, dtype: DType, vector: bool) -> Value 
         b.ins().splat(t, scalar)
     } else { scalar }
 }
-fn relu(b: &mut FunctionBuilder, x: Value, dtype: DType) -> Value {
-    let zero = number(b, 0.0, dtype, false);
+fn relu(b: &mut FunctionBuilder, x: Value, dtype: DType, vector: bool) -> Value {
+    let zero = number(b, 0.0, dtype, vector);
+    if vector && dtype.float() {
+        return b.ins().fmax(x, zero);
+    }
     let negative = if dtype.float() {
         b.ins().fcmp(FloatCC::LessThan, x, zero)
     } else if dtype.signed() {
         b.ins().icmp(IntCC::SignedLessThan, x, zero)
-    } else { return x };
+    } else {
+        return x;
+    };
     b.ins().select(negative, zero, x)
 }
 fn expr(b: &mut FunctionBuilder, e: &Expr, args: &[Value], i: Value, dtype: DType, vector: bool) -> Value {
     match e {
+        Expr::Unsafe(inner, _) => expr(b, inner, args, i, dtype, vector),
         Expr::Arg(a) => load(b, args[*a], i, dtype, vector),
         Expr::Number(n) => number(b, *n, dtype, vector),
         Expr::Neg(x) => {
@@ -61,8 +67,8 @@ fn expr(b: &mut FunctionBuilder, e: &Expr, args: &[Value], i: Value, dtype: DTyp
             if dtype.float() { b.ins().fneg(v) } else { b.ins().ineg(v) }
         }
         Expr::Relu(x) => {
-            let v = expr(b, x, args, i, dtype, false);
-            relu(b, v, dtype)
+            let v = expr(b, x, args, i, dtype, vector);
+            relu(b, v, dtype, vector)
         }
         Expr::Binary(op, a, c) => {
             let x = expr(b, a, args, i, dtype, vector);
@@ -135,13 +141,13 @@ fn reduce(b: &mut FunctionBuilder, args: &[Value], out: Value, n: Value, a: usiz
     let next = b.ins().iadd_imm(i, 1);
     b.ins().jump(head, &[next, next_acc]);
     b.switch_to_block(done);
-    let acc = if activation { relu(b, acc, output) } else { acc };
+    let acc = if activation { relu(b, acc, output, false) } else { acc };
     store(b, out, zero, output, acc);
 }
 fn vectorizable(e: &Expr) -> bool {
     match e {
         Expr::Arg(_) | Expr::Number(_) => true,
-        Expr::Neg(x) => vectorizable(x),
+        Expr::Neg(x) | Expr::Relu(x) | Expr::Unsafe(x, _) => vectorizable(x),
         Expr::Binary(_, a, b) => vectorizable(a) && vectorizable(b),
         _ => false,
     }
@@ -149,35 +155,50 @@ fn vectorizable(e: &Expr) -> bool {
 
 fn matmul(b: &mut FunctionBuilder, args: &[Value], out: Value, n: Value, m: Value, k: Value,
           a: usize, c: usize, input: DType, output: DType, activation: bool, ptr: Type) {
-    let head = b.create_block();
-    let body = b.create_block();
+    let row_head = b.create_block();
+    let row_body = b.create_block();
+    let col_head = b.create_block();
+    let col_body = b.create_block();
     let inner = b.create_block();
     let step = b.create_block();
     let finish = b.create_block();
+    let row_next = b.create_block();
     let done = b.create_block();
-    b.append_block_param(head, ptr);
+    b.append_block_param(row_head, ptr);
+    b.append_block_param(col_head, ptr);
     b.append_block_param(inner, ptr);
     b.append_block_param(inner, ty(output));
-    let total = b.ins().imul(m, n);
+
     let zero = b.ins().iconst(ptr, 0);
-    b.ins().jump(head, &[zero]);
-    b.switch_to_block(head);
-    let i = b.block_params(head)[0];
-    let more = b.ins().icmp(IntCC::UnsignedLessThan, i, total);
-    b.ins().brif(more, body, &[], done, &[]);
-    b.switch_to_block(body);
-    let row = b.ins().udiv(i, n);
-    let col = b.ins().urem(i, n);
+    b.ins().jump(row_head, &[zero]);
+
+    b.switch_to_block(row_head);
+    let row = b.block_params(row_head)[0];
+    let more_rows = b.ins().icmp(IntCC::UnsignedLessThan, row, m);
+    b.ins().brif(more_rows, row_body, &[], done, &[]);
+
+    b.switch_to_block(row_body);
+    let row_a = b.ins().imul(row, k);
+    let row_out = b.ins().imul(row, n);
+    b.ins().jump(col_head, &[zero]);
+
+    b.switch_to_block(col_head);
+    let col = b.block_params(col_head)[0];
+    let more_cols = b.ins().icmp(IntCC::UnsignedLessThan, col, n);
+    b.ins().brif(more_cols, col_body, &[], row_next, &[]);
+
+    b.switch_to_block(col_body);
     let acc = number(b, 0.0, output, false);
     b.ins().jump(inner, &[zero, acc]);
+
     b.switch_to_block(inner);
     let j = b.block_params(inner)[0];
     let sum = b.block_params(inner)[1];
-    let more = b.ins().icmp(IntCC::UnsignedLessThan, j, k);
-    b.ins().brif(more, step, &[], finish, &[]);
+    let more_k = b.ins().icmp(IntCC::UnsignedLessThan, j, k);
+    b.ins().brif(more_k, step, &[], finish, &[]);
+
     b.switch_to_block(step);
-    let ai = b.ins().imul(row, k);
-    let ai = b.ins().iadd(ai, j);
+    let ai = b.ins().iadd(row_a, j);
     let ci = b.ins().imul(j, n);
     let ci = b.ins().iadd(ci, col);
     let x = load(b, args[a], ai, input, false);
@@ -196,13 +217,20 @@ fn matmul(b: &mut FunctionBuilder, args: &[Value], out: Value, n: Value, m: Valu
         let product = b.ins().imul(x, y);
         b.ins().iadd(sum, product)
     };
-    let next = b.ins().iadd_imm(j, 1);
-    b.ins().jump(inner, &[next, sum]);
+    let next_j = b.ins().iadd_imm(j, 1);
+    b.ins().jump(inner, &[next_j, sum]);
+
     b.switch_to_block(finish);
-    let sum = if activation { relu(b, sum, output) } else { sum };
-    store(b, out, i, output, sum);
-    let next = b.ins().iadd_imm(i, 1);
-    b.ins().jump(head, &[next]);
+    let sum = if activation { relu(b, sum, output, false) } else { sum };
+    let out_idx = b.ins().iadd(row_out, col);
+    store(b, out, out_idx, output, sum);
+    let next_col = b.ins().iadd_imm(col, 1);
+    b.ins().jump(col_head, &[next_col]);
+
+    b.switch_to_block(row_next);
+    let next_row = b.ins().iadd_imm(row, 1);
+    b.ins().jump(row_head, &[next_row]);
+
     b.switch_to_block(done);
 }
 
@@ -268,7 +296,7 @@ pub fn compile(kernel: &Kernel) -> Result<Vec<u8>, String> {
             let more = b.ins().icmp(IntCC::UnsignedLessThan, i, n);
             b.ins().brif(more, body, &[], exit, &[]);
             b.switch_to_block(body);
-            let v = if let Expr::Requantize(a, multiplier, shift, zero) = &kernel.expr {
+            let v = if let Expr::Requantize(a, multiplier, shift, zero) = kernel.expr.strip_unsafe() {
                 requantize(&mut b, args[*a], i, *multiplier, *shift, *zero, dtype)
             } else {
                 expr(&mut b, &kernel.expr, args, i, dtype, false)

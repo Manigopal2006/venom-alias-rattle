@@ -2,9 +2,10 @@
   "scopeName": "source.venom",
   "patterns": [
     { "name": "comment.line.double-slash.venom", "match": "//.*$" },
-    { "name": "keyword.control.venom", "match": "\\b(kernel|for|in|indices)\\b" },
-    { "name": "storage.type.venom", "match": "\\b(f32|f64|i8|i16|i32|i64|u8|u16|u32)\\b" },
-    { "name": "support.function.venom", "match": "\\b(relu|matmul|sum|dot|requantize)\\b" },
+    { "name": "keyword.control.venom", "match": "\\b(kernel|fn|for|in|indices|requires|ensures|invariant|unsafe)\\b" },
+    { "name": "constant.language.venom", "match": "\\b(true|false|result)\\b" },
+    { "name": "storage.type.venom", "match": "\\b(Tensor|f32|f64|i8|i16|i32|i64|u8|u16|u32)\\b" },
+    { "name": "support.function.venom", "match": "\\b(relu|matmul|sum|dot|requantize|is_finite|is_nan)\\b" },
     { "name": "constant.numeric.venom", "match": "\\b[0-9]+(\\.[0-9]+)?\\b" }
   ]
 }

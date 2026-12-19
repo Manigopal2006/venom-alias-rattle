@@ -6,12 +6,22 @@ import re
 import subprocess
 import sys
 import tempfile
-from urllib.parse import unquote, urlparse
 
 from . import _compiler
 
 _HELP = {
     "kernel": "Declares one numerical kernel per file.",
+    "fn": "Alias for `kernel` in contract-annotated declarations.",
+    "Tensor": "Dependent-shape tensor type syntax: Tensor<f32, [M, K]>.",
+    "requires": "Compile-time precondition proved as an assumption in Z3/CVC5.",
+    "ensures": "Compile-time postcondition checked against `result` in Z3/CVC5.",
+    "invariant": "Inductive loop invariant checked at base case (i = 0) and step (i -> i + 1).",
+    "unsafe": "Controlled unsafe expression block governed by SMT bounds and overflow proofs.",
+    "result": "Refers to the computed output value inside `ensures` contracts.",
+    "is_finite": "Abstract float finiteness predicate for `requires`/`ensures`.",
+    "is_nan": "Abstract float NaN predicate for `requires`/`ensures`.",
+    "true": "Boolean literal true.",
+    "false": "Boolean literal false.",
     "f32": "32 bit floating point values.",
     "f64": "64 bit floating point values.",
     "i8": "Signed 8 bit integers.",
@@ -50,28 +60,79 @@ def receive():
     return json.loads(sys.stdin.buffer.read(size))
 
 
+def _diag_from_json(payload, source):
+    diag = payload.get("diagnostic") or {}
+    lines = source.splitlines()
+    line = max(int(diag.get("line", 1)) - 1, 0)
+    start_char = max(int(diag.get("column", 1)) - 1, 0)
+    end_default = len(lines[line]) if line < len(lines) else start_char + 1
+    end_char = max(int(diag.get("end_column", end_default + 1)) - 1, start_char + 1)
+    msg = diag.get("message", "Verification failed")
+    if diag.get("contract"):
+        msg += f"\ncontract: {diag['contract']}"
+    if diag.get("counterexample"):
+        ce = ", ".join(f"{k}={v}" for k, v in diag["counterexample"].items())
+        msg += f"\ncounterexample: {ce}"
+    if diag.get("hint"):
+        msg += f"\nhint: {diag['hint']}"
+    code = diag.get("code", "V001")
+    severity = 2 if code in ("V000", "V002") else 1
+    return {
+        "range": {
+            "start": {"line": line, "character": start_char},
+            "end": {"line": line, "character": end_char},
+        },
+        "severity": severity,
+        "code": code,
+        "source": "venom",
+        "message": msg,
+    }
+
+
 def diagnose(uri, source):
     diagnostics = []
     try:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "document.vm"
             path.write_text(source, encoding="utf-8")
-            result = subprocess.run([_compiler(), "--describe", str(path)],
-                                    capture_output=True, text=True)
+            result = subprocess.run(
+                [_compiler(), "--verify", "--json", str(path)],
+                capture_output=True,
+                text=True,
+            )
             if result.returncode:
-                lines = source.splitlines()
-                line = next((i for i, text in enumerate(lines) if "kernel" in text), 0)
-                end = len(lines[line]) if lines else 0
-                diagnostics.append({"range": {"start": {"line": line, "character": 0},
-                                              "end": {"line": line, "character": end}},
-                                    "severity": 1, "source": "venom",
-                                    "message": result.stderr.strip() or "Compilation failed"})
+                parsed = None
+                for raw_line in reversed(result.stderr.splitlines()):
+                    s = raw_line.strip()
+                    if s.startswith("{") and s.endswith("}"):
+                        try:
+                            parsed = json.loads(s)
+                            break
+                        except json.JSONDecodeError:
+                            pass
+                if parsed is not None:
+                    diagnostics.append(_diag_from_json(parsed, source))
+                else:
+                    lines = source.splitlines()
+                    line = next((i for i, text in enumerate(lines) if "kernel" in text), 0)
+                    end = len(lines[line]) if lines else 0
+                    diagnostics.append({
+                        "range": {
+                            "start": {"line": line, "character": 0},
+                            "end": {"line": line, "character": end},
+                        },
+                        "severity": 1,
+                        "source": "venom",
+                        "message": result.stderr.strip() or "Compilation failed",
+                    })
     except (OSError, RuntimeError) as exc:
-        diagnostics.append({"range": {"start": {"line": 0, "character": 0},
-                                      "end": {"line": 0, "character": 0}},
-                            "severity": 2, "source": "venom", "message": str(exc)})
-    send({"method": "textDocument/publishDiagnostics",
-          "params": {"uri": uri, "diagnostics": diagnostics}})
+        diagnostics.append({
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+            "severity": 2,
+            "source": "venom",
+            "message": str(exc),
+        })
+    send({"method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": diagnostics}})
 
 
 def main():
@@ -80,9 +141,14 @@ def main():
         params = message.get("params") or {}
         result = None
         if method == "initialize":
-            result = {"capabilities": {"textDocumentSync": 1, "hoverProvider": True,
-                                       "completionProvider": {"triggerCharacters": []}},
-                      "serverInfo": {"name": "venom-lsp", "version": "0.1.0"}}
+            result = {
+                "capabilities": {
+                    "textDocumentSync": 1,
+                    "hoverProvider": True,
+                    "completionProvider": {"triggerCharacters": []},
+                },
+                "serverInfo": {"name": "venom-lsp", "version": "0.2.0"},
+            }
         elif method == "exit":
             break
         elif method == "textDocument/didOpen":

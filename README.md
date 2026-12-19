@@ -1,12 +1,14 @@
 # Venom
 
-Venom compiles numerical kernels in `.vm` files into native shared libraries.
-The frontend and Cranelift backend are written in Rust. Python loads the
-libraries and passes contiguous NumPy or CPU PyTorch storage to them.
+Venom compiles numerical kernels in `.vm` files into native shared libraries using a
+Rust frontend, an SMT-LIB 2 formal verifier (Z3 or CVC5), and a lightweight Cranelift
+backend targeting Apple Silicon (ARM64). Python loads the compiled libraries with
+zero-copy memory capabilities for NumPy, OpenCV `Mat`, CPU PyTorch tensors, and
+PEP 3118 buffers.
 
 ## Setup on Apple Silicon
 
-Install Rust, Python and Apple Command Line Tools, then run from the repository:
+Install Rust, Python, Apple Command Line Tools, and Z3 (`brew install z3`), then run:
 
 ```zsh
 source .venv/bin/activate
@@ -14,57 +16,74 @@ python3 -m pip install -e .
 cargo build --locked
 python3 examples/demo.py
 python3 examples/tensors.py
+python3 -m unittest tests/test_venom.py
 ```
 
-The first load compiles the kernel and caches the library in `.venom-cache`
-beside the source. Set `VENOMC` to the compiler executable if it is outside
-the repository. The system `cc` links Cranelift's native object file.
+By default, compilation runs formal verification in Fast Mode (`-memory:1024`,
+2 s per-obligation timeout) before code generation. Use `VENOM_SMT_SOLVER=cvc5`
+to switch solvers or `VENOM_SMT_TIMEOUT_MS` to adjust the timeout. Pass
+`--unchecked` (or `verify=False` in Python) only when explicitly bypassing proofs.
+
+The first load compiles the kernel and caches the library plus its proof report in
+`.venom-cache` beside the source. Set `VENOMC` to override the compiler executable.
+
+## CLI
+
+```zsh
+venomc INPUT.vm OUTPUT.dylib                  # Verify (Fast Mode) + compile
+venomc --strict INPUT.vm OUTPUT.dylib         # Verify (Strict Mode) + compile + ARM64 audit
+venomc --verify --json INPUT.vm               # Verify only, structured JSON output
+venomc --describe --json INPUT.vm             # Inspect parsed signature, contracts & flags
+venomc --unchecked INPUT.vm OUTPUT.dylib      # Explicit opt-out skipping SMT proofs
+```
 
 ## Language
 
-Each file declares one kernel. Elementwise expressions support input names,
-decimal constants, parentheses, unary minus, arithmetic and `relu`.
+Each file declares one kernel (`kernel` or `fn`) and accepts either `f32[N]` or
+`Tensor<f32, [N]>` shape syntax. Supported types are `f32`, `f64`, `i8`, `i16`,
+`i32`, `i64`, `u8`, `u16`, and `u32`.
+
+### Contracts & Formal Verification
+
+Add `requires` (preconditions), `ensures` (postconditions using `result`),
+`invariant` (inductive loop invariants), and controlled `unsafe { ... }` blocks:
 
 ```text
-kernel scaled_sum(a: f32[N], b: f32[N]) -> f32[N] = (a + b) * 0.5
+kernel safe_add(a: i32[N], b: i32[N]) -> i32[N]
+    requires a >= -1000000 && a <= 1000000
+    requires b >= -1000000 && b <= 1000000
+    ensures result >= -2000000 && result <= 2000000
+= a + b
 ```
 
-An indexed loop can express the same operation:
+```text
+kernel quantized_matmul(a: i8[M,K], b: i8[K,N]) -> i32[M,N]
+    requires K <= 65536
+= matmul(a, b)
+```
 
 ```text
-kernel add(a: f32[N], b: f32[N]) -> f32[N] {
+kernel unsafe_scale(a: i32[N]) -> i32[N]
+    requires a >= -10000 && a <= 10000
+    ensures result >= -20000 && result <= 20000
+{
     for i in indices(a) {
-        out[i] = a[i] + b[i]
+        invariant i >= 0 && i <= N
+        out[i] = unsafe { a[i] * 2 }
     }
 }
 ```
 
-Use `matmul`, `sum` or `dot` for loops that accumulate values. These can be
-wrapped in `relu` to fuse the activation.
+- **Integer arithmetic**: verified with exact fixed-width SMT-LIB 2 bit-vectors (`(_ BitVec w)` widened to detect any signed/unsigned overflow or underflow).
+- **Reductions & quantized `matmul`**: verifies worst-case accumulator bounds from input dtype ranges and `requires` bounds on `K` or `N`.
+- **`requantize(a, multiplier, shift, zero)`**: verifies 64-bit multiplication safety and clamped `i8`/`u8` postconditions.
+- **Floating point (`f32`/`f64`)**: uses abstract real arithmetic bounds and non-zero divisor checks (avoiding slow IEEE-754 bit-blasting).
+- **Loop invariants**: verified inductively (base case `i = 0`, step `i -> i + 1`).
+- **Diagnostics**: failing proofs exit non-zero and render Rust-style caret diagnostics plus counterexamples; Python raises `VenomVerificationError` with `.counterexample` and `.to_json()`.
 
-```text
-kernel layer(a: f32[M,K], b: f32[K,N]) -> f32[M,N] = relu(matmul(a, b))
-kernel dot_product(a: i8[N], b: i8[N]) -> i32[] = dot(a, b)
-```
+See `examples/buggy_overflow.vm` for a kernel rejected by Z3 with an exact counterexample.
 
-The examples above are separate files. Supported types are `f32`, `f64`,
-`i8`, `i16`, `i32`, `i64`, `u8`, `u16` and `u32`. Narrow integer
-matrix products and reductions can accumulate into `i32`. Integer arithmetic
-wraps at the result width. Integer division is unsupported.
-
-Use `requantize` to convert an i32 accumulator to a clamped i8 or u8 result.
-The scale is an integer multiplier divided by two raised to the shift.
-The signed right shift rounds toward negative infinity.
-
-~~~text
-kernel quantize(a: i32[N]) -> i8[N] = requantize(a, 3, 8, 0)
-~~~
-
-Named dimensions must match across arguments and the result. An empty shape
-`[]` leaves an input shape unspecified. Reduction outputs are scalars.
-Inputs must be contiguous and share a NumPy or PyTorch backend. PyTorch
-supports CPU tensors. Floating point kernels support autograd through a
-PyTorch reconstruction of the expression during backpropagation.
+## Python Integration & Capability Guard
 
 ```python
 import venom
@@ -75,28 +94,28 @@ import vector_add
 result = vector_add.vector_add(a, b)
 ```
 
-Alternatively, use `venom.load("path/to/kernel.vm")` to get a callable.
-Eligible floating point expressions use 128 bit vector operations with a
-scalar tail. Other kernels use scalar loops.
+Use `venom.load("path/to/kernel.vm", inspect=True)` to print active `TensorCapability`
+descriptors (`base_ptr`, `byte_len`, `strides`, `shape`, `permissions`) and verified
+proof obligations. Pass `strict=True` to enable Strict Mode binary auditing.
 
-## Editor support
+Before calling compiled ARM64 code, `venom/capability.py` (mirroring `src/capability.rs`)
+validates non-null pointers, element alignment, shape/stride byte ranges, read/write
+permissions, and non-aliasing (mutable output cannot overlap read-only inputs).
 
-The language server runs over standard I/O with `python3 -m venom.lsp`.
-It provides compiler diagnostics, completions and keyword hover help.
+## Codegen & SIMD
 
-For VS Code, open `editors/vscode` in an extension development window after
-running `npm install` in that directory. The extension looks for the
-workspace's `.venv` and built compiler. Configure `venom.pythonPath` and
-`venom.compilerPath` to override those paths.
+- Eligible floating-point elementwise expressions—including `relu` (lowered via `fmax`)—use 128-bit SIMD vector loops (`f32x4`/`f64x2`) with a scalar tail.
+- Matrix multiplication uses nested `row`/`col`/`k` loops without per-element division/modulo.
+- Verified `unsafe { ... }` blocks compile with zero runtime bounds-checking overhead.
 
-Other editors can launch the same language server for `.vm` files.
+## Editor Support
 
-## Limits
+Run the LSP server over stdio with `python3 -m venom.lsp`. It invokes
+`venomc --verify --json` to publish exact line/column diagnostics and counterexamples,
+and provides completions/hover help for contract and kernel keywords.
 
-The language supports elementwise indexed loops and built in reductions and
-matrix multiplication. It has no general nested loop syntax, broadcasting
-or GPU execution. Matrix multiplication uses
-straightforward scalar accumulation.
+## Known Limits
 
-Formal proofs, Sail ARM, Isla and seL4 style capability isolation are not
-implemented. The compiler does not establish the PRD's formal guarantees.
+- No `f16` code generation or general arbitrary nested loops/broadcasting yet.
+- Python uses `ctypes` + `subprocess` rather than an in-process PyO3/`rust-numpy` extension.
+- Strict Mode disassembles and audits emitted ARM64 instructions via `otool`/`objdump` and detects `isla-footprint`/`isla-axiomatic` if installed, but full Sail ARM NZCV symbolic execution requires an external Sail ARM IR model and Isla installation.

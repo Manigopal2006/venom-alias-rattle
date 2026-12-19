@@ -1,0 +1,2 @@
+// Intentionally buggy kernel: Z3 rejects compilation with an exact i8 overflow counterexample.
+kernel buggy_overflow(a: i8[N], b: i8[N]) -> i8[N] = a + b

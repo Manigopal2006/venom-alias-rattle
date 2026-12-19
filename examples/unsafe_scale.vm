@@ -1,0 +1,10 @@
+// Controlled unsafe block with inductive loop invariant and proven arithmetic bounds.
+kernel unsafe_scale(a: i32[N]) -> i32[N]
+    requires a >= -10000 && a <= 10000
+    ensures result >= -20000 && result <= 20000
+{
+    for i in indices(a) {
+        invariant i >= 0 && i <= N
+        out[i] = unsafe { a[i] * 2 }
+    }
+}

@@ -1,0 +1,6 @@
+// Proven overflow-free signed 32-bit addition with explicit contracts.
+kernel safe_add(a: i32[N], b: i32[N]) -> i32[N]
+    requires a >= -1000000 && a <= 1000000
+    requires b >= -1000000 && b <= 1000000
+    ensures result >= -2000000 && result <= 2000000
+= a + b

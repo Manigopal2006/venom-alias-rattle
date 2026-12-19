@@ -1,0 +1,121 @@
+"""Verification, capability isolation, and execution tests for Venom."""
+
+import array
+import ctypes
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+import numpy as np
+
+import venom
+from venom.capability import (
+    CAP_READ,
+    CAP_WRITE,
+    TensorCapability,
+    build_numpy_capability,
+    check_no_aliasing,
+)
+from venom.errors import VenomCapabilityError, VenomVerificationError
+
+ROOT = Path(__file__).resolve().parent.parent
+HAS_SOLVER = shutil.which("z3") is not None or shutil.which("cvc5") is not None
+
+
+class CapabilityTests(unittest.TestCase):
+    def test_struct_layout_and_aliasing(self):
+        a = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+        b = np.empty_like(a)
+        cap_a, _ = build_numpy_capability(a, "f32", CAP_READ, "a")
+        cap_b, _ = build_numpy_capability(b, "f32", CAP_READ | CAP_WRITE, "out")
+        self.assertEqual(cap_a.byte_len, 16)
+        self.assertTrue(cap_a.can_read())
+        self.assertFalse(cap_a.can_write())
+        check_no_aliasing([("a", cap_a)], cap_b)
+        with self.assertRaises(VenomCapabilityError):
+            check_no_aliasing([("a", cap_a)], cap_a)
+
+    def test_misaligned_pointer_rejected(self):
+        raw = np.zeros(12, dtype=np.uint8)
+        view = np.frombuffer(raw[1:9], dtype=np.float32)
+        with self.assertRaises(VenomCapabilityError):
+            build_numpy_capability(view, "f32", CAP_READ, "misaligned")
+
+    def test_pep3118_buffer_support(self):
+        fn = venom.load(ROOT / "examples" / "vector_add.vm", verify=False)
+        a = array.array("f", [1.0, 2.0, 3.0])
+        b = array.array("f", [4.0, 5.0, 6.0])
+        out = fn(a, b)
+        np.testing.assert_allclose(out, np.array([5.0, 7.0, 9.0], dtype=np.float32))
+
+
+class ExecutionTests(unittest.TestCase):
+    def test_vector_add_and_matmul_relu(self):
+        add = venom.load(ROOT / "examples" / "vector_add.vm", verify=False)
+        a = np.array([1.0, -2.0, 3.0, 4.0, 5.0], dtype=np.float32)
+        b = np.array([4.0, 5.0, 6.0, 7.0, 8.0], dtype=np.float32)
+        np.testing.assert_allclose(add(a, b), a + b)
+
+        mm = venom.load(ROOT / "examples" / "matmul_relu.vm", verify=False)
+        x = np.array([[1.0, -2.0], [3.0, 4.0]], dtype=np.float32)
+        y = np.array([[5.0, 6.0], [7.0, -8.0]], dtype=np.float32)
+        expected = np.maximum(x @ y, 0.0)
+        np.testing.assert_allclose(mm(x, y), expected)
+
+
+@unittest.skipUnless(HAS_SOLVER, "Requires z3 or cvc5 on PATH")
+class FormalVerificationTests(unittest.TestCase):
+    def test_overflow_rejected_with_counterexample(self):
+        with self.assertRaises(VenomVerificationError) as ctx:
+            venom.load(ROOT / "examples" / "buggy_overflow.vm")
+        err = ctx.exception
+        self.assertTrue(err.counterexample)
+        parsed = json.loads(err.to_json())
+        self.assertFalse(parsed["ok"])
+        self.assertIsNotNone(parsed["diagnostic"]["counterexample"])
+
+    def test_verified_safe_add(self):
+        fn = venom.load(ROOT / "examples" / "safe_add_verified.vm")
+        a = np.array([10, -20, 30], dtype=np.int32)
+        b = np.array([40, 50, -60], dtype=np.int32)
+        np.testing.assert_array_equal(fn(a, b), a + b)
+        self.assertTrue(fn.verification["verified"])
+        self.assertIn("VERIFIED", fn.inspect())
+
+    def test_verified_quantized_matmul(self):
+        fn = venom.load(ROOT / "examples" / "quantized_matmul.vm")
+        q = np.array([[1, -2], [3, 4]], dtype=np.int8)
+        np.testing.assert_array_equal(fn(q, q), q.astype(np.int32) @ q.astype(np.int32))
+        self.assertTrue(fn.verification["verified"])
+
+    def test_unbounded_quantized_matmul_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "unbounded_qmm.vm"
+            bad.write_text(
+                "kernel bad_qmm(a: i8[M,K], b: i8[K,N]) -> i32[M,N] = matmul(a, b)\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(VenomVerificationError) as ctx:
+                venom.load(bad)
+            self.assertIn("K", ctx.exception.counterexample or {})
+
+    def test_verified_unsafe_scale_with_invariant(self):
+        fn = venom.load(ROOT / "examples" / "unsafe_scale.vm")
+        a = np.array([-5, 0, 12], dtype=np.int32)
+        np.testing.assert_array_equal(fn(a), a * 2)
+        self.assertTrue(fn.verification["verified"])
+
+    def test_requantize_verified(self):
+        fn = venom.load(ROOT / "examples" / "requantize.vm")
+        a = np.array([-100000, 0, 256, 100000], dtype=np.int32)
+        out = fn(a)
+        self.assertEqual(out.dtype, np.int8)
+        self.assertEqual(int(out[0]), -128)
+        self.assertEqual(int(out[2]), 3)
+        self.assertEqual(int(out[3]), 127)
+
+
+if __name__ == "__main__":
+    unittest.main()
