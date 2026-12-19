@@ -1,0 +1,2 @@
+// Accumulate signed 8 bit products in 32 bits.
+kernel quantized_matmul(a: i8[M,K], b: i8[K,N]) -> i32[M,N] = matmul(a, b)

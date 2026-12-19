@@ -1,82 +1,139 @@
-"""Load Venom numerical kernels as Python callables."""
+"""Compile and call Venom numerical kernels."""
 
 import ctypes
 import hashlib
 import importlib.abc
 import importlib.util
+import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 
 import numpy as np
 
+_DTYPES = {"f32": "float32", "f64": "float64", "i8": "int8", "i16": "int16",
+           "i32": "int32", "i64": "int64", "u8": "uint8", "u16": "uint16", "u32": "uint32"}
+
 
 def _compiler():
     configured = os.environ.get("VENOMC")
     if configured:
-        return configured
-    local = Path(__file__).resolve().parent.parent / "target" / "debug" / "venomc"
-    if local.is_file():
-        return str(local)
+        return str(Path(configured).resolve())
+    root = Path(__file__).resolve().parent.parent
+    for profile in ("release", "debug"):
+        local = root / "target" / profile / "venomc"
+        if local.is_file():
+            return str(local)
     found = shutil.which("venomc")
     if found:
         return found
     raise RuntimeError("Build venomc with cargo build or set VENOMC to its path.")
 
 
+def _shapes(spec, arrays):
+    bindings = {}
+    for arg, array in zip(spec["args"], arrays):
+        dims = arg["dims"]
+        if not dims:
+            continue
+        if len(dims) != len(array.shape):
+            raise ValueError(f"{arg['name']} expects rank {len(dims)}")
+        for dim, size in zip(dims, array.shape):
+            if dim.isdigit():
+                if int(dim) != size:
+                    raise ValueError(f"Expected dimension {dim}, got {size}")
+            elif bindings.setdefault(dim, size) != size:
+                raise ValueError(f"Dimension {dim} does not match")
+    pair = spec["matmul"]
+    reduction = spec["reduction"]
+    if reduction is not None:
+        a = arrays[reduction["a"]]
+        if reduction["b"] is not None and tuple(arrays[reduction["b"]].shape) != tuple(a.shape):
+            raise ValueError("dot inputs must have matching shapes")
+        shape = ()
+        n, m, k = int(a.numel()) if hasattr(a, "numel") else int(a.size), 0, 0
+    elif pair is None:
+        shape = tuple(arrays[0].shape)
+        if any(tuple(a.shape) != shape for a in arrays):
+            raise ValueError("Elementwise input shapes must match")
+        n, m, k = int(arrays[0].numel()) if hasattr(arrays[0], "numel") else int(arrays[0].size), 0, 0
+    else:
+        a, b = (arrays[i] for i in pair)
+        if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]:
+            raise ValueError("matmul expects compatible rank two arrays")
+        m, k, n = int(a.shape[0]), int(a.shape[1]), int(b.shape[1])
+        shape = (m, n)
+    dims = spec["output"]["dims"]
+    if dims:
+        try:
+            declared = tuple(int(d) if d.isdigit() else bindings[d] for d in dims)
+        except KeyError as e:
+            raise ValueError(f"Unbound output dimension {e.args[0]}") from e
+        if declared != shape:
+            raise ValueError(f"Output shape {shape} does not match {declared}")
+    return shape, n, m, k
+
+
 def load(path):
-    """Compile a .vm file and return its callable kernel."""
+    """Compile a kernel and return a callable accepting NumPy or CPU torch tensors."""
     path = Path(path).resolve()
-    source = path.read_bytes()
-    compiler = Path(_compiler()).resolve()
-    digest = hashlib.sha256(source + compiler.read_bytes() + sys.platform.encode()).hexdigest()
+    compiler = _compiler()
+    spec = json.loads(subprocess.check_output([compiler, "--describe", str(path)], text=True))
+    digest = hashlib.sha256(path.read_bytes() + Path(compiler).read_bytes()
+                            + sys.platform.encode()).hexdigest()
     cache = path.parent / ".venom-cache"
     cache.mkdir(exist_ok=True)
     library = cache / (digest + (".dylib" if sys.platform == "darwin" else ".so"))
     if not library.exists():
-        subprocess.run([str(compiler), str(path), str(library)], check=True)
-
-    header = re.search(rb"\bkernel\s+(\w+)\s*\((.*?)\)\s*->\s*(f32|f64)\s*\[\s*\]",
-                       re.sub(rb"//[^\n]*", b"", source), re.S)
-    if header is None:
-        raise ValueError("Cannot read kernel signature")
-    name = header.group(1).decode()
-    arguments = re.findall(rb"(\w+)\s*:\s*(f32|f64)\s*\[\s*\]", header.group(2))
-    names = [arg[0].decode() for arg in arguments]
-    dtype = np.dtype("float32" if header.group(3) == b"f32" else "float64")
+        subprocess.run([compiler, str(path), str(library)], check=True)
     lib = ctypes.CDLL(str(library))
     func = lib.venom_kernel
-    func.argtypes = [ctypes.c_void_p] * (len(names) + 1) + [ctypes.c_size_t]
+    func.argtypes = [ctypes.c_void_p] * (len(spec["args"]) + 1) + [ctypes.c_size_t] * 3
     func.restype = None
+    autograd_function = None
+
+    def torch_native(torch, *arrays):
+        shape, n, m, k = _shapes(spec, arrays)
+        dtype = getattr(torch, _DTYPES[spec["output"]["dtype"]])
+        output = torch.empty(shape, dtype=dtype, device="cpu")
+        func(*(a.data_ptr() for a in arrays), output.data_ptr(), n, m, k)
+        return output
 
     def kernel(*arrays):
-        if len(arrays) != len(names):
-            raise TypeError(f"{name} expects {len(names)} arrays")
+        nonlocal autograd_function
+        if len(arrays) != len(spec["args"]):
+            raise TypeError(f"{spec['name']} expects {len(spec['args'])} inputs")
         torch = sys.modules.get("torch")
         if isinstance(arrays[0], np.ndarray):
-            if any(not isinstance(a, np.ndarray) or a.dtype != dtype or not a.flags.c_contiguous for a in arrays):
-                raise TypeError(f"Expected contiguous NumPy arrays of {dtype}")
-            if any(a.shape != arrays[0].shape for a in arrays):
-                raise ValueError("Input shapes must match")
-            output = np.empty_like(arrays[0])
-            func(*(a.ctypes.data for a in arrays), output.ctypes.data, output.size)
+            for a, arg in zip(arrays, spec["args"]):
+                if not isinstance(a, np.ndarray) or a.dtype != np.dtype(_DTYPES[arg["dtype"]]) or not a.flags.c_contiguous:
+                    raise TypeError(f"{arg['name']} expects a contiguous NumPy array of {arg['dtype']}")
+            shape, n, m, k = _shapes(spec, arrays)
+            output = np.empty(shape, dtype=_DTYPES[spec["output"]["dtype"]])
+            func(*(a.ctypes.data for a in arrays), output.ctypes.data, n, m, k)
         elif torch is not None and isinstance(arrays[0], torch.Tensor):
-            torch_dtype = torch.float32 if dtype == np.dtype("float32") else torch.float64
-            if any(not isinstance(a, torch.Tensor) or a.device.type != "cpu"
-                   or a.dtype != torch_dtype or not a.is_contiguous() or a.requires_grad for a in arrays):
-                raise TypeError("Expected contiguous CPU tensors of the declared dtype without gradients")
-            if any(a.shape != arrays[0].shape for a in arrays):
-                raise ValueError("Input shapes must match")
-            output = torch.empty_like(arrays[0])
-            func(*(a.data_ptr() for a in arrays), output.data_ptr(), output.numel())
+            for a, arg in zip(arrays, spec["args"]):
+                dtype = getattr(torch, _DTYPES[arg["dtype"]], None)
+                if (not isinstance(a, torch.Tensor) or a.device.type != "cpu" or a.dtype != dtype
+                        or not a.is_contiguous()):
+                    raise TypeError(f"{arg['name']} expects a contiguous CPU tensor of {arg['dtype']}")
+            if any(a.requires_grad for a in arrays):
+                if spec["output"]["dtype"] not in ("f32", "f64"):
+                    raise TypeError("Gradients require floating point outputs")
+                if autograd_function is None:
+                    from .autograd import make_function
+                    autograd_function = make_function(torch, spec["expression"],
+                                                      lambda *xs: torch_native(torch, *xs))
+                output = autograd_function.apply(*arrays)
+            else:
+                output = torch_native(torch, *arrays)
         else:
             raise TypeError("Expected NumPy arrays or CPU PyTorch tensors")
         return output
 
-    kernel.__name__ = name
+    kernel.__name__ = spec["name"]
     kernel._library = lib
     return kernel
 

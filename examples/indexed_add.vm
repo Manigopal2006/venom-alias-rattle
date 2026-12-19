@@ -1,0 +1,5 @@
+kernel indexed_add(a: f32[N], b: f32[N]) -> f32[N] {
+    for i in indices(a) {
+        out[i] = a[i] + b[i]
+    }
+}

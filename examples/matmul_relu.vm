@@ -1,0 +1,1 @@
+kernel matmul_relu(a: f32[M,K], b: f32[K,N]) -> f32[M,N] = relu(matmul(a, b))

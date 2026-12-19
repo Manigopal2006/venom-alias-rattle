@@ -1,0 +1,1 @@
+kernel quantize(a: i32[N]) -> i8[N] = requantize(a, 3, 8, 0)

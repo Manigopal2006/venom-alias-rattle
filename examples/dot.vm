@@ -1,0 +1,1 @@
+kernel dot_product(a: i8[N], b: i8[N]) -> i32[] = dot(a, b)

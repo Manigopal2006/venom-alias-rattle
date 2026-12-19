@@ -1,0 +1,39 @@
+{
+  "name": "venom-language",
+  "displayName": "Venom",
+  "description": "Language support for Venom numerical kernels",
+  "version": "0.1.0",
+  "publisher": "venom-local",
+  "engines": { "vscode": "^1.90.0" },
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:venom"],
+  "contributes": {
+    "languages": [{
+      "id": "venom",
+      "aliases": ["Venom"],
+      "extensions": [".vm"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{
+      "language": "venom",
+      "scopeName": "source.venom",
+      "path": "./syntaxes/venom.tmLanguage.json"
+    }],
+    "configuration": {
+      "title": "Venom",
+      "properties": {
+        "venom.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Python executable with venom-vm installed. Defaults to the workspace .venv on macOS or python3."
+        },
+        "venom.compilerPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to venomc. Defaults to the workspace target directory."
+        }
+      }
+    }
+  },
+  "dependencies": { "vscode-languageclient": "^9.0.1" }
+}
