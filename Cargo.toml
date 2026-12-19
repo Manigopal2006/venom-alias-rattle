@@ -1,0 +1,9 @@
+[package]
+name = "venomc"
+version = "0.1.0"
+edition = "2021"
+description = "Compiler for small numerical kernels"
+
+[[bin]]
+name = "venomc"
+path = "src/main.rs"
