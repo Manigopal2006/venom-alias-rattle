@@ -145,6 +145,7 @@ pub enum CmpOp {
 }
 
 impl CmpOp {
+    #[allow(dead_code)]
     pub fn symbol(self) -> &'static str {
         match self {
             Self::Eq => "==",
@@ -187,6 +188,7 @@ pub struct Contract {
 #[derive(Clone, Debug)]
 pub struct Kernel {
     pub name: String,
+    pub const_params: Vec<String>,
     pub args: Vec<(String, TensorType)>,
     pub output: TensorType,
     pub expr: Expr,
@@ -246,6 +248,7 @@ impl Kernel {
         let invs: Vec<_> = self.invariants.iter().map(|c| c.text.clone()).collect();
         json!({
             "name": self.name,
+            "const_params": self.const_params,
             "args": args,
             "output": {
                 "dtype": self.output.dtype.name(),
@@ -807,6 +810,38 @@ impl<'a> Parser<'a> {
             self.expect("kernel")?
         };
         let (name, _) = self.ident()?;
+        let mut const_params = Vec::new();
+        if self.peek() == "<" {
+            self.take()?;
+            if self.peek() != ">" {
+                loop {
+                    self.expect("const")?;
+                    let (dim_name, dim_span) = self.ident()?;
+                    if const_params.contains(&dim_name) {
+                        return Err(self.err(
+                            "E027",
+                            format!("Duplicate const dimension parameter `{dim_name}`"),
+                            dim_span,
+                        ));
+                    }
+                    self.expect(":")?;
+                    let ty_tok = self.take_tok()?;
+                    if ty_tok.text != "usize" {
+                        return Err(self.err(
+                            "E028",
+                            format!("Const generic dimension must have type `usize`, got `{}`", ty_tok.text),
+                            ty_tok.span,
+                        ));
+                    }
+                    const_params.push(dim_name);
+                    if self.peek() != "," {
+                        break;
+                    }
+                    self.take()?;
+                }
+            }
+            self.expect(">")?;
+        }
         self.expect("(")?;
         let mut args = Vec::new();
         loop {
@@ -889,6 +924,7 @@ impl<'a> Parser<'a> {
         let uses_unsafe = expr.contains_unsafe();
         let k = Kernel {
             name,
+            const_params,
             args,
             output,
             expr,
@@ -900,6 +936,29 @@ impl<'a> Parser<'a> {
             uses_unsafe,
             header_span,
         };
+
+        if !k.const_params.is_empty() {
+            for (_, t) in &k.args {
+                for d in &t.dims {
+                    if !d.chars().all(|c| c.is_ascii_digit()) && !k.const_params.contains(d) {
+                        return Err(self.err(
+                            "E029",
+                            format!("Undeclared const dimension `{d}` in kernel signature"),
+                            k.header_span.clone(),
+                        ));
+                    }
+                }
+            }
+            for d in &k.output.dims {
+                if !d.chars().all(|c| c.is_ascii_digit()) && !k.const_params.contains(d) {
+                    return Err(self.err(
+                        "E029",
+                        format!("Undeclared const dimension `{d}` in output signature"),
+                        k.header_span.clone(),
+                    ));
+                }
+            }
+        }
 
         if k.loop_index.is_some() && (k.matmul().is_some() || k.reduction().is_some()) {
             return Err(self.err(

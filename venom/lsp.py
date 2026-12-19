@@ -38,6 +38,7 @@ _HELP = {
     "requantize": "Scales i32 values by an integer multiplier and right shift, adds a zero point and clamps to i8 or u8.",
 }
 _documents = {}
+_verifications = {}
 
 
 def send(message):
@@ -89,8 +90,10 @@ def _diag_from_json(payload, source):
     }
 
 
-def diagnose(uri, source):
+def _verify_source(source):
+    """Run venomc --verify --json and return (diagnostics, verification_summary)."""
     diagnostics = []
+    verification = None
     try:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "document.vm"
@@ -112,9 +115,10 @@ def diagnose(uri, source):
                             pass
                 if parsed is not None:
                     diagnostics.append(_diag_from_json(parsed, source))
+                    verification = parsed.get("verification")
                 else:
                     lines = source.splitlines()
-                    line = next((i for i, text in enumerate(lines) if "kernel" in text), 0)
+                    line = next((i for i, text in enumerate(lines) if "kernel" in text or re.match(r"^\s*fn\b", text)), 0)
                     end = len(lines[line]) if lines else 0
                     diagnostics.append({
                         "range": {
@@ -125,6 +129,15 @@ def diagnose(uri, source):
                         "source": "venom",
                         "message": result.stderr.strip() or "Compilation failed",
                     })
+            else:
+                for raw_line in reversed(result.stdout.splitlines()):
+                    s = raw_line.strip()
+                    if s.startswith("{") and s.endswith("}"):
+                        try:
+                            verification = json.loads(s).get("verification")
+                            break
+                        except json.JSONDecodeError:
+                            pass
     except (OSError, RuntimeError) as exc:
         diagnostics.append({
             "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
@@ -132,7 +145,39 @@ def diagnose(uri, source):
             "source": "venom",
             "message": str(exc),
         })
+    return diagnostics, verification
+
+
+def diagnose(uri, source):
+    diagnostics, verification = _verify_source(source)
+    _verifications[uri] = verification
     send({"method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": diagnostics}})
+
+
+def code_lenses(uri):
+    source = _documents.get(uri, "")
+    verification = _verifications.get(uri)
+    if verification is None:
+        return []
+    lines = source.splitlines()
+    decl_line = next(
+        (i for i, text in enumerate(lines) if re.match(r"^\s*(kernel|fn)\b", text)),
+        0,
+    )
+    if verification.get("verified"):
+        count = len(verification.get("obligations") or [])
+        solver = verification.get("solver", "smt")
+        ms = verification.get("elapsed_ms", 0)
+        title = f"✔ Verified ({solver}, {count} obligations, {ms} ms)"
+    else:
+        title = "✘ Verification failed"
+    return [{
+        "range": {
+            "start": {"line": decl_line, "character": 0},
+            "end": {"line": decl_line, "character": len(lines[decl_line]) if lines else 0},
+        },
+        "command": {"title": title, "command": ""},
+    }]
 
 
 def main():
@@ -146,6 +191,7 @@ def main():
                     "textDocumentSync": 1,
                     "hoverProvider": True,
                     "completionProvider": {"triggerCharacters": []},
+                    "codeLensProvider": {"resolveProvider": False},
                 },
                 "serverInfo": {"name": "venom-lsp", "version": "0.2.0"},
             }
@@ -163,7 +209,10 @@ def main():
         elif method == "textDocument/didClose":
             uri = params["textDocument"]["uri"]
             _documents.pop(uri, None)
+            _verifications.pop(uri, None)
             send({"method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": []}})
+        elif method == "textDocument/codeLens":
+            result = code_lenses(params["textDocument"]["uri"])
         elif method == "textDocument/completion":
             result = [{"label": key, "detail": value} for key, value in _HELP.items()]
         elif method == "textDocument/hover":

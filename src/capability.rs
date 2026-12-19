@@ -139,6 +139,15 @@ mod tests {
     }
 
     #[test]
+    fn capability_struct_offsets() {
+        assert_eq!(std::mem::offset_of!(TensorCapability, base_ptr), 0);
+        assert_eq!(std::mem::offset_of!(TensorCapability, byte_len), 8);
+        assert_eq!(std::mem::offset_of!(TensorCapability, strides), 16);
+        assert_eq!(std::mem::offset_of!(TensorCapability, shape), 48);
+        assert_eq!(std::mem::offset_of!(TensorCapability, permissions), 80);
+    }
+
+    #[test]
     fn capability_rejects_out_of_bounds_stride() {
         let mut buf = [0u8; 8];
         let bad = TensorCapability {

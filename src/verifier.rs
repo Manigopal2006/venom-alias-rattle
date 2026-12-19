@@ -1129,11 +1129,11 @@ pub fn verify(
     else if kernel.matmul().is_some() || kernel.reduction().is_some() {
         let out_dt = kernel.output.dtype;
         if !out_dt.float() {
-            let (in_idx, other_idx) = if let Some((a, b, _)) = kernel.matmul() {
-                (a, Some(b))
+            let (in_idx, other_idx, has_relu) = if let Some((a, b, act)) = kernel.matmul() {
+                (a, Some(b), act)
             } else {
-                let (a, b, _) = kernel.reduction().unwrap();
-                (a, b)
+                let (a, b, act) = kernel.reduction().unwrap();
+                (a, b, act)
             };
             let in_dt = kernel.args[in_idx].1.dtype;
             let (out_min, out_max) = out_dt.int_bounds().unwrap();
@@ -1155,10 +1155,14 @@ pub fn verify(
             };
 
             let mut vars: BTreeMap<String, VarSort> = BTreeMap::new();
+            for d in &dims {
+                vars.insert(d.clone(), VarSort::Bv { bits: 64, signed: false });
+            }
             let k_var = if count_dim.chars().all(|c| c.is_ascii_digit()) {
                 count_dim.clone()
             } else {
-                vars.insert(count_dim.clone(), VarSort::Bv { bits: 64, signed: false });
+                vars.entry(count_dim.clone())
+                    .or_insert(VarSort::Bv { bits: 64, signed: false });
                 count_dim.clone()
             };
             let a_el = format!("{}_elem", kernel.args[in_idx].0);
@@ -1172,7 +1176,7 @@ pub fn verify(
             let mut asserts = Vec::new();
             let dim_sort = VarSort::Bv { bits: 64, signed: false };
             for req in &kernel.requires {
-                if contract_mentions_only(req, &[count_dim.clone()]) {
+                if contract_mentions_only(req, &dims) {
                     if let Ok(a) = encode_contract(&req.expr, &vars, None, &dim_sort, None) {
                         asserts.push(a);
                     }
@@ -1246,7 +1250,141 @@ pub fn verify(
                     obligations.push(res);
                 }
             }
+
+            // Check any `ensures` contracts against the worst-case accumulated output range.
+            if !kernel.ensures.is_empty() {
+                let mut ens_vars = vars.clone();
+                let res_var = "__venom_result".to_string();
+                let res_sort = VarSort::Bv { bits: 128, signed: out_dt.signed() };
+                ens_vars.insert(res_var.clone(), res_sort.clone());
+                let mut ens_asserts = asserts.clone();
+                if has_relu && out_dt.signed() {
+                    let z128 = bv_lit(0, 128);
+                    let eff_lo = format!("(ite (bvslt {lo_acc} {z128}) {z128} {lo_acc})");
+                    let eff_hi = format!("(ite (bvslt {hi_acc} {z128}) {z128} {hi_acc})");
+                    ens_asserts.push(format!("(and (bvsle {eff_lo} {res_var}) (bvsle {res_var} {eff_hi}))"));
+                } else if out_dt.signed() {
+                    ens_asserts.push(format!("(and (bvsle {lo_acc} {res_var}) (bvsle {res_var} {hi_acc}))"));
+                } else {
+                    ens_asserts.push(format!("(and (bvule {lo_acc} {res_var}) (bvule {res_var} {hi_acc}))"));
+                }
+                let ens_decls = build_decls(&ens_vars);
+                for (k, ens) in kernel.ensures.iter().enumerate() {
+                    match encode_contract(&ens.expr, &ens_vars, Some(&res_var), &res_sort, None) {
+                        Ok(ens_goal) => match session.check_obligation(&ens_decls, &ens_asserts, &ens_goal, &ens_vars) {
+                            Ok((status, model)) => {
+                                let res = result_from_status(
+                                    format!("ensures_{k}"),
+                                    "contract".into(),
+                                    status,
+                                    ens.span.line,
+                                    model,
+                                    "Postcondition holds over worst-case accumulator range",
+                                    "Postcondition can be violated by accumulator output",
+                                );
+                                record_failure(&res, ens.span.clone(), Some(ens.text.clone()), "Strengthen `requires` bounds or adjust the postcondition.");
+                                obligations.push(res);
+                            }
+                            Err(e) => {
+                                let res = ObligationResult {
+                                    name: format!("ensures_{k}"),
+                                    kind: "contract".into(),
+                                    status: "unknown".into(),
+                                    detail: e,
+                                    line: ens.span.line,
+                                    counterexample: None,
+                                };
+                                record_failure(&res, ens.span.clone(), Some(ens.text.clone()), "Check contract syntax.");
+                                obligations.push(res);
+                            }
+                        },
+                        Err(e) => {
+                            let res = ObligationResult {
+                                name: format!("ensures_{k}"),
+                                kind: "contract".into(),
+                                status: "unknown".into(),
+                                detail: e,
+                                line: ens.span.line,
+                                counterexample: None,
+                            };
+                            record_failure(&res, ens.span.clone(), Some(ens.text.clone()), "Check contract expression.");
+                            obligations.push(res);
+                        }
+                    }
+                }
+            }
         } else {
+            let has_relu = kernel
+                .matmul()
+                .map(|(_, _, act)| act)
+                .or_else(|| kernel.reduction().map(|(_, _, act)| act))
+                .unwrap_or(false);
+            if !kernel.ensures.is_empty() {
+                let mut ens_vars: BTreeMap<String, VarSort> = BTreeMap::new();
+                let res_var = "__venom_result".to_string();
+                ens_vars.insert(res_var.clone(), VarSort::Real);
+                for d in &dims {
+                    ens_vars.insert(d.clone(), VarSort::Real);
+                }
+                let mut ens_asserts = Vec::new();
+                for d in &dims {
+                    ens_asserts.push(format!("(>= {d} 0.0)"));
+                }
+                if has_relu {
+                    ens_asserts.push(format!("(>= {res_var} 0.0)"));
+                }
+                for req in &kernel.requires {
+                    if contract_mentions_only(req, &dims) {
+                        if let Ok(a) = encode_contract(&req.expr, &ens_vars, None, &VarSort::Real, None) {
+                            ens_asserts.push(a);
+                        }
+                    }
+                }
+                let ens_decls = build_decls(&ens_vars);
+                for (k, ens) in kernel.ensures.iter().enumerate() {
+                    match encode_contract(&ens.expr, &ens_vars, Some(&res_var), &VarSort::Real, None) {
+                        Ok(ens_goal) => match session.check_obligation(&ens_decls, &ens_asserts, &ens_goal, &ens_vars) {
+                            Ok((status, model)) => {
+                                let res = result_from_status(
+                                    format!("ensures_{k}"),
+                                    "contract".into(),
+                                    status,
+                                    ens.span.line,
+                                    model,
+                                    "Postcondition proven under abstract real model",
+                                    "Postcondition violated under abstract real model",
+                                );
+                                record_failure(&res, ens.span.clone(), Some(ens.text.clone()), "Strengthen `requires` or fix the postcondition.");
+                                obligations.push(res);
+                            }
+                            Err(e) => {
+                                let res = ObligationResult {
+                                    name: format!("ensures_{k}"),
+                                    kind: "contract".into(),
+                                    status: "unknown".into(),
+                                    detail: e,
+                                    line: ens.span.line,
+                                    counterexample: None,
+                                };
+                                record_failure(&res, ens.span.clone(), Some(ens.text.clone()), "Check contract syntax.");
+                                obligations.push(res);
+                            }
+                        },
+                        Err(e) => {
+                            let res = ObligationResult {
+                                name: format!("ensures_{k}"),
+                                kind: "contract".into(),
+                                status: "unknown".into(),
+                                detail: e,
+                                line: ens.span.line,
+                                counterexample: None,
+                            };
+                            record_failure(&res, ens.span.clone(), Some(ens.text.clone()), "Check contract expression.");
+                            obligations.push(res);
+                        }
+                    }
+                }
+            }
             obligations.push(ObligationResult {
                 name: "float_abstract_model".into(),
                 kind: "float".into(),
@@ -1393,7 +1531,7 @@ pub fn verify(
 
         let mut divisors = Vec::new();
         collect_divisors_real(&kernel.expr, kernel, &mut divisors);
-        if !divisors.is_empty() && !kernel.requires.is_empty() {
+        if !divisors.is_empty() {
             for (k, d) in divisors.iter().enumerate() {
                 let goal = format!("(not (= {d} 0.0))");
                 match session.check_obligation(&decls, &asserts, &goal, &vars) {

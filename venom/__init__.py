@@ -178,6 +178,24 @@ def load(path, *, inspect=False, strict=False, verify=True, solver=None):
     func = lib.venom_kernel
     func.argtypes = [ctypes.c_void_p] * (len(spec["args"]) + 1) + [ctypes.c_size_t] * 3
     func.restype = None
+    guarded_func = getattr(lib, "venom_kernel_guarded", None)
+    if guarded_func is not None:
+        guarded_func.argtypes = [ctypes.POINTER(TensorCapability)] * (len(spec["args"]) + 1) + [ctypes.c_size_t] * 3
+        guarded_func.restype = ctypes.c_int32
+    _CAP_ERRORS = {
+        1: "Capability permission violation (native guard)",
+        2: "Capability byte bounds or overflow violation (native guard)",
+        3: "Capability null or misaligned pointer violation (native guard)",
+        4: "Capability memory aliasing violation (native guard)",
+    }
+
+    def _invoke(in_caps, in_ptrs, out_cap, out_ptr, n, m, k):
+        if guarded_func is not None:
+            rc = int(guarded_func(*(ctypes.byref(c) for _, c in in_caps), ctypes.byref(out_cap), n, m, k))
+            if rc != 0:
+                raise VenomCapabilityError(_CAP_ERRORS.get(rc, f"Native capability guard rejected call (code {rc})"))
+        else:
+            func(*in_ptrs, out_ptr, n, m, k)
     autograd_function = None
     last_caps = []
 
@@ -200,7 +218,7 @@ def load(path, *, inspect=False, strict=False, verify=True, solver=None):
         last_caps.clear()
         last_caps.extend(in_caps)
         last_caps.append(("output", out_cap))
-        func(*in_ptrs, out_ptr, n, m, k)
+        _invoke(in_caps, in_ptrs, out_cap, out_ptr, n, m, k)
         return output
 
     def kernel(*arrays):
@@ -257,7 +275,7 @@ def load(path, *, inspect=False, strict=False, verify=True, solver=None):
             last_caps.clear()
             last_caps.extend(in_caps)
             last_caps.append(("output", out_cap))
-            func(*in_ptrs, out_ptr, n, m, k)
+            _invoke(in_caps, in_ptrs, out_cap, out_ptr, n, m, k)
         return output
 
     kernel.__name__ = spec["name"]

@@ -210,7 +210,7 @@ fn matmul(b: &mut FunctionBuilder, args: &[Value], out: Value, n: Value, m: Valu
             (b.ins().uextend(ty(output), x), b.ins().uextend(ty(output), y))
         }
     } else { (x, y) };
-    let sum = if output.float() {
+    let next_sum = if output.float() {
         let product = b.ins().fmul(x, y);
         b.ins().fadd(sum, product)
     } else {
@@ -218,7 +218,7 @@ fn matmul(b: &mut FunctionBuilder, args: &[Value], out: Value, n: Value, m: Valu
         b.ins().iadd(sum, product)
     };
     let next_j = b.ins().iadd_imm(j, 1);
-    b.ins().jump(inner, &[next_j, sum]);
+    b.ins().jump(inner, &[next_j, next_sum]);
 
     b.switch_to_block(finish);
     let sum = if activation { relu(b, sum, output, false) } else { sum };
@@ -310,6 +310,186 @@ pub fn compile(kernel: &Kernel) -> Result<Vec<u8>, String> {
         b.seal_all_blocks();
         b.finalize();
     }
-    module.define_function(id, &mut ctx).map_err(|e| e.to_string())?;
+    if let Err(errors) = cranelift_codegen::verify_function(&ctx.func, module.isa()) {
+        return Err(format!("Cranelift verifier error:\n{errors}\n\nIR:\n{}", ctx.func.display()));
+    }
+    module.define_function(id, &mut ctx).map_err(|e| format!("{e:?}"))?;
+
+    // Emit native seL4-style capability guard trampoline (`venom_kernel_guarded`)
+    // that validates permissions, alignment, byte bounds, and non-aliasing once
+    // at entry before invoking the proven zero-bounds-check `venom_kernel`.
+    // Return codes: 0 = ok, 1 = permission, 2 = bounds/overflow, 3 = null/align, 4 = aliasing.
+    let mut gsig = module.make_signature();
+    for _ in 0..kernel.args.len() + 4 { gsig.params.push(AbiParam::new(ptr)); }
+    gsig.returns.push(AbiParam::new(types::I32));
+    let gid = module
+        .declare_function("venom_kernel_guarded", Linkage::Export, &gsig)
+        .map_err(|e| e.to_string())?;
+    let mut gctx = module.make_context();
+    gctx.func.signature = gsig;
+    let mut gfc = FunctionBuilderContext::new();
+    {
+        let mut b = FunctionBuilder::new(&mut gctx.func, &mut gfc);
+        let kernel_ref = module.declare_func_in_func(id, b.func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let params = b.block_params(entry).to_vec();
+        let count = kernel.args.len();
+        let in_caps = &params[..count];
+        let (out_cap, n, m, k) = (params[count], params[count + 1], params[count + 2], params[count + 3]);
+
+        let err_perm = b.create_block();
+        let err_bounds = b.create_block();
+        let err_align = b.create_block();
+        let err_alias = b.create_block();
+        let do_call = b.create_block();
+
+        let checked_mul_bytes = |b: &mut FunctionBuilder, elems: Value, elem_bytes: i64, fail_blk| -> Value {
+            let eb = b.ins().iconst(ptr, elem_bytes);
+            let (prod, ovf) = b.ins().umul_overflow(elems, eb);
+            let next = b.create_block();
+            b.ins().brif(ovf, fail_blk, &[], next, &[]);
+            b.switch_to_block(next);
+            prod
+        };
+        let checked_mul_dims = |b: &mut FunctionBuilder, a: Value, c: Value, fail_blk| -> Value {
+            let (prod, ovf) = b.ins().umul_overflow(a, c);
+            let next = b.create_block();
+            b.ins().brif(ovf, fail_blk, &[], next, &[]);
+            b.switch_to_block(next);
+            prod
+        };
+
+        let validate_cap = |b: &mut FunctionBuilder, cap_ptr: Value, need_perm: i64, req_bytes: Value, elem_bytes: i64| -> Value {
+            let base = b.ins().load(ptr, MemFlags::new(), cap_ptr, 0);
+            let byte_len = b.ins().load(ptr, MemFlags::new(), cap_ptr, 8);
+            let perms = b.ins().load(types::I8, MemFlags::new(), cap_ptr, 80);
+            let perms = b.ins().uextend(types::I32, perms);
+            let need = b.ins().iconst(types::I32, need_perm);
+            let masked = b.ins().band(perms, need);
+            let perm_ok = b.ins().icmp(IntCC::Equal, masked, need);
+            let b1 = b.create_block();
+            b.ins().brif(perm_ok, b1, &[], err_perm, &[]);
+            b.switch_to_block(b1);
+
+            let bounds_ok = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, req_bytes, byte_len);
+            let b2 = b.create_block();
+            b.ins().brif(bounds_ok, b2, &[], err_bounds, &[]);
+            b.switch_to_block(b2);
+
+            let zero = b.ins().iconst(ptr, 0);
+            let nonempty = b.ins().icmp(IntCC::NotEqual, req_bytes, zero);
+            let check_ptr = b.create_block();
+            let done_ptr = b.create_block();
+            b.ins().brif(nonempty, check_ptr, &[], done_ptr, &[]);
+            b.switch_to_block(check_ptr);
+            let non_null = b.ins().icmp(IntCC::NotEqual, base, zero);
+            let align_blk = b.create_block();
+            b.ins().brif(non_null, align_blk, &[], err_align, &[]);
+            b.switch_to_block(align_blk);
+            let eb_mask = b.ins().iconst(ptr, elem_bytes - 1);
+            let rem = b.ins().band(base, eb_mask);
+            let aligned = b.ins().icmp(IntCC::Equal, rem, zero);
+            b.ins().brif(aligned, done_ptr, &[], err_align, &[]);
+            b.switch_to_block(done_ptr);
+            base
+        };
+
+        let mut in_ranges: Vec<(Value, Value)> = Vec::new();
+        let mut raw_args: Vec<Value> = Vec::with_capacity(count + 4);
+        let mm = kernel.matmul();
+        let red = kernel.reduction();
+        for (idx, cap_ptr) in in_caps.iter().enumerate() {
+            let eb = bytes(kernel.args[idx].1.dtype);
+            let elems = if let Some((a_idx, _, _)) = mm {
+                if idx == a_idx {
+                    checked_mul_dims(&mut b, m, k, err_bounds)
+                } else {
+                    checked_mul_dims(&mut b, k, n, err_bounds)
+                }
+            } else {
+                n
+            };
+            let req = checked_mul_bytes(&mut b, elems, eb, err_bounds);
+            let base = validate_cap(&mut b, *cap_ptr, 0x01, req, eb);
+            raw_args.push(base);
+            in_ranges.push((base, req));
+        }
+
+        let out_eb = bytes(kernel.output.dtype);
+        let out_elems = if mm.is_some() {
+            checked_mul_dims(&mut b, m, n, err_bounds)
+        } else if red.is_some() {
+            b.ins().iconst(ptr, 1)
+        } else {
+            n
+        };
+        let out_req = checked_mul_bytes(&mut b, out_elems, out_eb, err_bounds);
+        let out_base = validate_cap(&mut b, out_cap, 0x02, out_req, out_eb);
+
+        // Non-aliasing check: output [out_base, out_base + out_req) must not overlap any input.
+        let zero = b.ins().iconst(ptr, 0);
+        let out_nonempty = b.ins().icmp(IntCC::NotEqual, out_req, zero);
+        let alias_loop = b.create_block();
+        b.ins().brif(out_nonempty, alias_loop, &[], do_call, &[]);
+        b.switch_to_block(alias_loop);
+        let (out_end, out_ovf) = b.ins().uadd_overflow(out_base, out_req);
+        let alias_next = b.create_block();
+        b.ins().brif(out_ovf, err_bounds, &[], alias_next, &[]);
+        b.switch_to_block(alias_next);
+        for (in_base, in_req) in in_ranges {
+            let in_nonempty = b.ins().icmp(IntCC::NotEqual, in_req, zero);
+            let chk_blk = b.create_block();
+            let after_blk = b.create_block();
+            b.ins().brif(in_nonempty, chk_blk, &[], after_blk, &[]);
+            b.switch_to_block(chk_blk);
+            let (in_end, in_ovf) = b.ins().uadd_overflow(in_base, in_req);
+            let cmp1_blk = b.create_block();
+            b.ins().brif(in_ovf, err_bounds, &[], cmp1_blk, &[]);
+            b.switch_to_block(cmp1_blk);
+            let out_lt_in_end = b.ins().icmp(IntCC::UnsignedLessThan, out_base, in_end);
+            let cmp2_blk = b.create_block();
+            b.ins().brif(out_lt_in_end, cmp2_blk, &[], after_blk, &[]);
+            b.switch_to_block(cmp2_blk);
+            let in_lt_out_end = b.ins().icmp(IntCC::UnsignedLessThan, in_base, out_end);
+            b.ins().brif(in_lt_out_end, err_alias, &[], after_blk, &[]);
+            b.switch_to_block(after_blk);
+        }
+        b.ins().jump(do_call, &[]);
+
+        b.switch_to_block(do_call);
+        raw_args.push(out_base);
+        raw_args.push(n);
+        raw_args.push(m);
+        raw_args.push(k);
+        b.ins().call(kernel_ref, &raw_args);
+        let ok = b.ins().iconst(types::I32, 0);
+        b.ins().return_(&[ok]);
+
+        b.switch_to_block(err_perm);
+        let c1 = b.ins().iconst(types::I32, 1);
+        b.ins().return_(&[c1]);
+
+        b.switch_to_block(err_bounds);
+        let c2 = b.ins().iconst(types::I32, 2);
+        b.ins().return_(&[c2]);
+
+        b.switch_to_block(err_align);
+        let c3 = b.ins().iconst(types::I32, 3);
+        b.ins().return_(&[c3]);
+
+        b.switch_to_block(err_alias);
+        let c4 = b.ins().iconst(types::I32, 4);
+        b.ins().return_(&[c4]);
+
+        b.seal_all_blocks();
+        b.finalize();
+    }
+    if let Err(errors) = cranelift_codegen::verify_function(&gctx.func, module.isa()) {
+        return Err(format!("Cranelift guarded verifier error:\n{errors}\n\nIR:\n{}", gctx.func.display()));
+    }
+    module.define_function(gid, &mut gctx).map_err(|e| format!("{e:?}"))?;
+
     module.finish().emit().map_err(|e| e.to_string())
 }

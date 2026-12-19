@@ -228,16 +228,13 @@ fn run() -> i32 {
         eprintln!("venomc: {e}");
         return 1;
     }
-    let status = Command::new("cc")
-        .arg(if cfg!(target_os = "macos") {
-            "-dynamiclib"
-        } else {
-            "-shared"
-        })
-        .arg(&tmp)
-        .arg("-o")
-        .arg(output)
-        .status();
+    let mut link = Command::new("cc");
+    if cfg!(target_os = "macos") {
+        link.arg("-dynamiclib");
+    } else {
+        link.arg("-shared");
+    }
+    let status = link.arg(&tmp).arg("-o").arg(output).status();
     let _ = fs::remove_file(&tmp);
     let status = match status {
         Ok(s) => s,
